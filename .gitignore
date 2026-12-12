@@ -1,0 +1,12 @@
+node_modules
+.next
+out
+dist
+.vercel
+*.log
+.env
+.env.*
+!.env.example
+tsconfig.tsbuildinfo
+coverage
+.DS_Store
