@@ -74,3 +74,8 @@ export function tokenBySymbol(symbol: string): CatalogToken | null {
 export function tokenByMint(mint: string): CatalogToken | null {
   return TOKEN_SYMBOLS.map((symbol) => TOKENS[symbol]).find((token) => token.mint === mint) ?? null;
 }
+
+/** Only these mints may trigger a paid CoinGecko lookup. */
+export function isAcceptedMint(mint: string): boolean {
+  return tokenByMint(mint) != null;
+}

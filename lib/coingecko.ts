@@ -1,19 +1,13 @@
 import "server-only";
 
+import { takeBudget, takeClientBudget } from "./budget";
 import { createTtlCache } from "./cache";
-import { allowUpstream } from "./rate-limit";
-import { TOKENS, type TokenSymbol } from "./tokens";
+import { coingeckoEndpoint, coingeckoRequestHeaders, readCoingeckoConfig } from "./config";
+import { STALE_NOTICE } from "./copy";
+import { isAcceptedMint, TOKENS, type TokenSymbol } from "./tokens";
 import { emptyFacts, type TokenFacts } from "./types";
 
-/**
- * Solana's onchain network id is `solana`.
- * Checked 2026-12-12 against live APIs:
- * GeckoTerminal GET /networks/solana/tokens/{usdc} returned 200,
- * GET /networks/sol/tokens/{usdc} returned 404,
- * and CoinGecko's onchain docs use the same `solana` id.
- * Public api.coingecko.com onchain routes currently return 401 without a key,
- * so those calls fall through to CoinGecko's public GeckoTerminal onchain API.
- */
+/** Solana's onchain network id is `solana`, checked live on 2026-12-12. */
 const SOLANA_NETWORK = "solana";
 
 const priceCache = createTtlCache<PriceBook>(4);
@@ -33,86 +27,30 @@ export type PriceBook = {
   updatedAt: string;
   attribution: "Powered by CoinGecko";
   prices: Record<TokenSymbol, PriceQuote>;
+  stale?: boolean;
+  notice?: string;
 };
 
-type Remote = { status: number; json: unknown; source: "coingecko" | "geckoterminal" };
-
-let preferTerminal: boolean | null = null;
-let modePromise: Promise<void> | null = null;
-
-function coingeckoBase(): string {
-  const fallback = "https://api.coingecko.com/api/v3";
-  const raw = process.env.COINGECKO_API_BASE_URL?.trim();
-  if (!raw) return fallback;
-  try {
-    const url = new URL(raw);
-    const host = url.hostname.toLowerCase();
-    if (url.protocol !== "https:" || (host !== "api.coingecko.com" && host !== "pro-api.coingecko.com")) {
-      return fallback;
-    }
-    return raw.replace(/\/$/, "");
-  } catch {
-    return fallback;
-  }
-}
-
-function coingeckoHeaders(): Record<string, string> {
-  const headers: Record<string, string> = { accept: "application/json" };
-  const key = process.env.COINGECKO_API_KEY?.trim();
-  if (!key) return headers;
-  const pro = coingeckoBase().includes("pro-api.coingecko.com");
-  headers[pro ? "x-cg-pro-api-key" : "x-cg-demo-api-key"] = key;
-  return headers;
-}
-
 async function fetchJson(url: string, headers: Record<string, string>): Promise<{ status: number; json: unknown }> {
-  if (!allowUpstream()) return { status: 429, json: null };
   try {
     const response = await fetch(url, {
       headers,
       cache: "no-store",
+      redirect: "error",
       signal: AbortSignal.timeout(8_000),
     });
     const json = await response.json().catch(() => null);
     return { status: response.status, json };
   } catch (error) {
-    console.error("upstream fetch failed", error instanceof Error ? error.name : "error");
+    console.error("coingecko fetch failed", error instanceof Error ? error.name : "error");
     return { status: 0, json: null };
   }
 }
 
-async function coingeckoGet(path: string): Promise<{ status: number; json: unknown }> {
-  return fetchJson(`${coingeckoBase()}${path}`, coingeckoHeaders());
-}
-
-async function ensureOnchainMode(): Promise<void> {
-  if (process.env.COINGECKO_API_KEY?.trim()) {
-    preferTerminal = false;
-    return;
-  }
-  if (preferTerminal !== null) return;
-  if (!modePromise) {
-    modePromise = (async () => {
-      const probe = await coingeckoGet(`/onchain/networks/${SOLANA_NETWORK}`);
-      preferTerminal = probe.status === 401 || probe.status === 403 || probe.status === 0;
-    })();
-  }
-  await modePromise;
-}
-
-async function onchainGet(suffix: string): Promise<Remote> {
-  await ensureOnchainMode();
-  if (!preferTerminal) {
-    const primary = await coingeckoGet(`/onchain/networks/${SOLANA_NETWORK}${suffix}`);
-    if (primary.status !== 401 && primary.status !== 403) {
-      return { ...primary, source: "coingecko" };
-    }
-    if (!process.env.COINGECKO_API_KEY?.trim()) preferTerminal = true;
-  }
-  const fallback = await fetchJson(`https://api.geckoterminal.com/api/v2/networks/${SOLANA_NETWORK}${suffix}`, {
-    accept: "application/json",
-  });
-  return { ...fallback, source: "geckoterminal" };
+async function coingeckoGet(path: string): Promise<{ status: number; json: unknown; source: "coingecko" }> {
+  const { baseUrl, apiKey } = readCoingeckoConfig();
+  const remote = await fetchJson(coingeckoEndpoint(baseUrl, path), coingeckoRequestHeaders(apiKey));
+  return { ...remote, source: "coingecko" };
 }
 
 function numberOrNull(value: unknown): number | null {
@@ -125,15 +63,38 @@ function stringOrNull(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value : null;
 }
 
-export async function getPrices(): Promise<PriceBook | null> {
+let pricesInFlight: Promise<PriceBook | null> | null = null;
+
+export async function getPrices(request?: Request): Promise<PriceBook | null> {
   const cached = priceCache.getFresh("prices");
   if (cached) return cached;
+  if (!pricesInFlight) {
+    pricesInFlight = loadPrices(request).finally(() => {
+      pricesInFlight = null;
+    });
+  }
+  return pricesInFlight;
+}
 
+function stalePrices(): PriceBook | null {
+  const saved = priceCache.getAny("prices");
+  if (!saved) return null;
+  const book: PriceBook = { ...saved.value, stale: true, notice: STALE_NOTICE };
+  priceCache.set("prices", book, 15_000);
+  return book;
+}
+
+async function loadPrices(request?: Request): Promise<PriceBook | null> {
+  const allowed = request
+    ? await takeClientBudget(request, "coingecko-prices", 6, 40)
+    : await takeBudget("coingecko-prices:all", 40);
+  if (!allowed) return stalePrices();
+  readCoingeckoConfig();
   const ids = Object.values(TOKENS).map((token) => token.priceId).join(",");
   const remote = await coingeckoGet(`/simple/price?ids=${ids}&vs_currencies=ngn,usd&include_last_updated_at=true`);
   if (remote.status !== 200 || !remote.json || typeof remote.json !== "object") {
     console.error("coingecko prices unavailable", remote.status);
-    return null;
+    return stalePrices();
   }
 
   const body = remote.json as Record<string, { ngn?: number; usd?: number }>;
@@ -158,6 +119,7 @@ export async function getPrices(): Promise<PriceBook | null> {
     updatedAt: new Date().toISOString(),
     attribution: "Powered by CoinGecko",
     prices,
+    stale: false,
   };
   priceCache.set("prices", book, 60_000);
   return book;
@@ -210,9 +172,42 @@ function encodeMint(mint: string): string {
   return encodeURIComponent(mint);
 }
 
-export async function checkToken(mint: string): Promise<TokenFacts> {
+const tokenInFlight = new Map<string, Promise<TokenFacts>>();
+
+export async function checkToken(mint: string, request?: Request): Promise<TokenFacts> {
+  if (!isAcceptedMint(mint)) {
+    return emptyFacts({ notFound: true, updatedAt: new Date().toISOString() });
+  }
   const cached = tokenCache.getFresh(mint);
   if (cached) return cached;
+  const existing = tokenInFlight.get(mint);
+  if (existing) return existing;
+  const pending = loadToken(mint, request).finally(() => {
+    tokenInFlight.delete(mint);
+  });
+  tokenInFlight.set(mint, pending);
+  return pending;
+}
+
+export async function readToken(mint: string, request?: Request): Promise<{ facts: TokenFacts; stale: boolean }> {
+  const fresh = tokenCache.getFresh(mint);
+  if (fresh && !fresh.unavailable) return { facts: fresh, stale: false };
+  const facts = await checkToken(mint, request);
+  if (!facts.unavailable) return { facts, stale: false };
+  const saved = tokenCache.getAny(mint);
+  if (saved && !saved.value.unavailable && !saved.value.notFound) {
+    return { facts: saved.value, stale: true };
+  }
+  return { facts, stale: false };
+}
+
+async function loadToken(mint: string, request?: Request): Promise<TokenFacts> {
+  const allowed = request
+    ? await takeClientBudget(request, "coingecko-token", 10, 80)
+    : await takeBudget("coingecko-token:all", 80);
+  if (!allowed) {
+    return emptyFacts({ unavailable: true, updatedAt: new Date().toISOString() });
+  }
 
   let encoded = mint;
   try {
@@ -222,9 +217,9 @@ export async function checkToken(mint: string): Promise<TokenFacts> {
   }
 
   const [tokenRes, infoRes, poolsRes] = await Promise.all([
-    onchainGet(`/tokens/${encoded}`),
-    onchainGet(`/tokens/${encoded}/info`),
-    onchainGet(`/tokens/${encoded}/pools?page=1`),
+    coingeckoGet(`/onchain/networks/${SOLANA_NETWORK}/tokens/${encoded}`),
+    coingeckoGet(`/onchain/networks/${SOLANA_NETWORK}/tokens/${encoded}/info`),
+    coingeckoGet(`/onchain/networks/${SOLANA_NETWORK}/tokens/${encoded}/pools?page=1`),
   ]);
 
   const statuses = [tokenRes.status, infoRes.status, poolsRes.status];

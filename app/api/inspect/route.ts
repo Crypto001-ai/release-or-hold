@@ -1,12 +1,15 @@
+import { BusyError, takeClientBudget } from "@/lib/budget";
 import { inspectSignature } from "@/lib/chain";
+import { isConfigurationError, requireServerSecrets } from "@/lib/config";
 import { ATTRIBUTION } from "@/lib/copy";
 import { checkToken } from "@/lib/coingecko";
 import { inspectToken } from "@/lib/decide";
 import { explorerTx } from "@/lib/links";
 import { json, readBody, tooLarge } from "@/lib/http";
+import { allowsSameOriginWrite } from "@/lib/same-origin";
 import { classifyCandidate } from "@/lib/keys";
 import { formatRaw, formatUsdCompact } from "@/lib/money";
-import { allowIp, clientIp } from "@/lib/rate-limit";
+import { isAcceptedMint } from "@/lib/tokens";
 import type { TokenFacts, VerdictCode } from "@/lib/types";
 
 export const runtime = "nodejs";
@@ -35,18 +38,55 @@ function publicToken(facts: TokenFacts, explained: ReturnType<typeof inspectToke
 }
 
 export async function POST(request: Request) {
-  if (!allowIp(`inspect:${clientIp(request)}`, 12)) {
-    return json({ error: "Too many checks. Wait a moment and try again.", attribution: ATTRIBUTION }, 429);
-  }
+  if (!allowsSameOriginWrite(request)) return json({ error: "Open this page to continue." }, 403);
   if (tooLarge(request)) return json({ error: "Request is too large." }, 413);
   const body = await readBody(request);
   const raw = body?.query ?? body?.mint ?? body?.signature;
   if (typeof raw !== "string") return json({ error: "Paste a token address or a transaction signature." }, 400);
   const candidate = classifyCandidate(raw);
   if (!candidate) return json({ error: "That is not a Solana token address or transaction signature." }, 400);
+  if (candidate.type === "address" && !isAcceptedMint(candidate.value)) {
+    return json({
+      kind: "mint",
+      query: candidate.value,
+      verdict: "HOLD",
+      tone: "bad",
+      releaseGoods: false,
+      reason: "Only USDC, USDT, SOL, JUP, and BONK can be checked.",
+      token: null,
+      transaction: null,
+      attribution: ATTRIBUTION,
+      checkedAt: new Date().toISOString(),
+    });
+  }
+  if (!(await takeClientBudget(request, "inspect", 8, 80))) {
+    return json({ error: "Too many checks from this network. Wait a moment." }, 429);
+  }
+  try {
+    requireServerSecrets();
+  } catch (error) {
+    const configured = isConfigurationError(error);
+    return json(
+      {
+        kind: candidate.type === "address" ? "mint" : "signature",
+        query: candidate.value,
+        verdict: "HOLD",
+        tone: "bad",
+        releaseGoods: false,
+        reason: configured
+          ? "This check is not configured. Do not release the goods."
+          : "This check could not be completed. Do not release the goods.",
+        token: null,
+        transaction: null,
+        attribution: ATTRIBUTION,
+        checkedAt: new Date().toISOString(),
+      },
+      configured ? 503 : 500,
+    );
+  }
 
   if (candidate.type === "address") {
-    const facts = await checkToken(candidate.value);
+    const facts = await checkToken(candidate.value, request);
     const explained = inspectToken(facts);
     const verdict: VerdictCode = explained.ok ? "WAIT" : "HOLD";
     const reason = explained.ok
@@ -90,7 +130,7 @@ export async function POST(request: Request) {
     }
 
     const primary = inspected.movements.find((movement) => movement.kind === "token" && movement.mint);
-    const facts = primary?.mint ? await checkToken(primary.mint) : null;
+    const facts = primary?.mint && isAcceptedMint(primary.mint) ? await checkToken(primary.mint, request) : null;
     const explained = facts ? inspectToken(facts) : null;
     let verdict: VerdictCode = "WAIT";
     let tone: "bad" | "pending" | "final" = "pending";
@@ -138,6 +178,23 @@ export async function POST(request: Request) {
       checkedAt: new Date().toISOString(),
     });
   } catch (error) {
+    if (error instanceof BusyError) {
+      return json(
+        {
+          kind: "signature",
+          query: candidate.value,
+          verdict: "HOLD",
+          tone: "bad",
+          releaseGoods: false,
+          reason: "Solana is busy right now. Nothing was cleared. Try again.",
+          token: null,
+          transaction: null,
+          attribution: ATTRIBUTION,
+          checkedAt: new Date().toISOString(),
+        },
+        503,
+      );
+    }
     console.error("inspect rpc failed", error instanceof Error ? error.name : "error");
     return json(
       {

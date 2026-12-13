@@ -2,23 +2,18 @@
 
 import "@/lib/browser-buffer";
 
-import { useEffect, useLayoutEffect, useMemo, useState } from "react";
-import { useSearchParams } from "next/navigation";
-import { ConnectionProvider, WalletProvider, useConnection, useWallet } from "@solana/wallet-adapter-react";
+import { useEffect, useLayoutEffect, useState } from "react";
+import { WalletProvider, useWallet } from "@solana/wallet-adapter-react";
 import { PhantomWalletAdapter } from "@solana/wallet-adapter-phantom";
 import { SolflareWalletAdapter } from "@solana/wallet-adapter-solflare";
 import {
   SolanaMobileWalletAdapter,
+  SolanaMobileWalletAdapterWalletName,
   createDefaultAddressSelector,
   createDefaultAuthorizationResultCache,
   createDefaultWalletNotFoundHandler,
 } from "@solana-mobile/wallet-adapter-mobile";
-import {
-  WalletAdapterNetwork,
-  WalletReadyState,
-  type Adapter,
-  type WalletName,
-} from "@solana/wallet-adapter-base";
+import { WalletAdapterNetwork, type Adapter, type WalletName } from "@solana/wallet-adapter-base";
 import { ComputeBudgetProgram, PublicKey, SystemProgram, Transaction } from "@solana/web3.js";
 import {
   createAssociatedTokenAccountInstruction,
@@ -26,18 +21,33 @@ import {
   getAssociatedTokenAddress,
 } from "@solana/spl-token";
 import { Attribution } from "@/components/Attribution";
-import { IN_APP_TIP, PUBLIC_SOLANA_RPC } from "@/lib/copy";
+import { RecipientAddress } from "@/components/RecipientAddress";
+import { IN_APP_TIP } from "@/lib/copy";
 import { phantomLink, solflareLink } from "@/lib/links";
 import { formatNgn, formatRate, formatTokenAmount } from "@/lib/money";
 import { attachReference } from "@/lib/reference";
-import { parseSaleLink, type SaleLink } from "@/lib/sale-link";
+import { type SaleLink } from "@/lib/sale-link";
 import { tokenBySymbol } from "@/lib/tokens";
+import { readWalletShell, type WalletShell } from "@/lib/wallet-shell";
+
+const CONNECT_OPTIONS: { name: WalletName; label: string; shell: WalletShell | null }[] = [
+  { name: "Phantom" as WalletName, label: "Connect Phantom", shell: "phantom" },
+  { name: "Solflare" as WalletName, label: "Connect Solflare", shell: "solflare" },
+  { name: SolanaMobileWalletAdapterWalletName, label: "Connect Mobile Wallet Adapter", shell: null },
+];
+
+function shortWallet(address: string): string {
+  return address.length > 10 ? `${address.slice(0, 4)}…${address.slice(-4)}` : address;
+}
+
+export { shortWallet };
 
 type Progress = "idle" | "sending" | "confirming" | "finalized" | "error";
 
 function plainError(error: unknown): string {
   const message = error instanceof Error ? error.message : "";
   if (message === "NO_TOKEN") return "Your wallet does not hold this token yet.";
+  if (message === "WALLET_SIGN") return "This wallet cannot approve the payment here. Open the link in Phantom or Solflare.";
   if (/user rejected|user denied|cancelled|canceled/i.test(message)) {
     return "You closed the approval. Nothing was sent.";
   }
@@ -58,8 +68,10 @@ function Receipt({ sale, now }: { sale: SaleLink; now: number | null }) {
   return (
     <section className="rounded-[28px] border border-line bg-card px-5 py-6">
       <p className="text-xs uppercase tracking-[0.18em] text-stone-500">Payment</p>
-      <h1 className="mt-2 font-display text-3xl font-semibold">{sale.label}</h1>
-      <p className="mt-6 font-display text-5xl leading-none">{formatNgn(sale.ngn)}</p>
+      <div className="mt-4">
+        <RecipientAddress address={sale.to} />
+      </div>
+      <h1 className="mt-6 font-display text-5xl leading-none">{formatNgn(sale.ngn)}</h1>
       <p className="mt-2 text-lg">
         {formatTokenAmount(sale.amt)} {sale.token}
       </p>
@@ -80,13 +92,9 @@ function Receipt({ sale, now }: { sale: SaleLink; now: number | null }) {
   );
 }
 
-function WalletLinks({
-  links,
-}: {
-  links: { phantom: string; solflare: string } | null;
-}) {
+function WalletLinks({ links }: { links: { phantom: string; solflare: string } | null }) {
   return (
-    <div className="mt-3 grid gap-2">
+    <>
       <a
         href={links?.phantom || "#"}
         onClick={(event) => {
@@ -105,7 +113,7 @@ function WalletLinks({
       >
         Open in Solflare
       </a>
-    </div>
+    </>
   );
 }
 
@@ -113,14 +121,14 @@ function PayActions({
   sale,
   expired,
   links,
+  walletShell,
 }: {
   sale: SaleLink;
   expired: boolean;
   links: { phantom: string; solflare: string } | null;
+  walletShell: WalletShell | null;
 }) {
-  const { connection } = useConnection();
-  const { wallets, wallet, select, connect, connected, connecting, publicKey, disconnect, sendTransaction } =
-    useWallet();
+  const { wallet, select, connect, connected, connecting, publicKey, disconnect, signTransaction } = useWallet();
   const [choice, setChoice] = useState<string | null>(null);
   const [progress, setProgress] = useState<Progress>("idle");
   const [error, setError] = useState<string | null>(null);
@@ -189,14 +197,21 @@ function PayActions({
         tx.add(attachReference(transfer, reference));
       } else {
         const mint = new PublicKey(token.mint);
+        const prepared = await fetch("/api/solana/prepare", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ payer: payer.toBase58(), vendor: vendor.toBase58(), mint: token.mint }),
+        });
+        const prepBody = (await prepared.json()) as {
+          sourceExists?: boolean;
+          destinationExists?: boolean;
+          error?: string;
+        };
+        if (!prepared.ok) throw new Error(prepBody.error || "Solana could not be reached.");
+        if (!prepBody.sourceExists) throw new Error("NO_TOKEN");
         const source = await getAssociatedTokenAddress(mint, payer, true);
         const destination = await getAssociatedTokenAddress(mint, vendor, true);
-        const [sourceInfo, destinationInfo] = await Promise.all([
-          connection.getAccountInfo(source),
-          connection.getAccountInfo(destination),
-        ]);
-        if (!sourceInfo) throw new Error("NO_TOKEN");
-        if (!destinationInfo) {
+        if (!prepBody.destinationExists) {
           tx.add(createAssociatedTokenAccountInstruction(payer, destination, vendor, mint));
         }
         const transfer = createTransferCheckedInstruction(
@@ -210,15 +225,31 @@ function PayActions({
         tx.add(attachReference(transfer, reference));
       }
 
-      const latest = await connection.getLatestBlockhash("confirmed");
-      tx.recentBlockhash = latest.blockhash;
-      tx.lastValidBlockHeight = latest.lastValidBlockHeight;
-      const sent = await sendTransaction(tx, connection, {
-        skipPreflight: false,
-        preflightCommitment: "confirmed",
-        maxRetries: 3,
+      const blockResponse = await fetch("/api/solana/blockhash");
+      const block = (await blockResponse.json()) as {
+        blockhash?: string;
+        lastValidBlockHeight?: number;
+        error?: string;
+      };
+      if (!blockResponse.ok || !block.blockhash || block.lastValidBlockHeight == null) {
+        throw new Error(block.error || "Solana could not be reached.");
+      }
+      tx.recentBlockhash = block.blockhash;
+      tx.lastValidBlockHeight = block.lastValidBlockHeight;
+      tx.feePayer = payer;
+      if (!signTransaction) throw new Error("WALLET_SIGN");
+      const signed = await signTransaction(tx);
+      const sentResponse = await fetch("/api/solana/send", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          saleId: sale.id,
+          transaction: Buffer.from(signed.serialize()).toString("base64"),
+        }),
       });
-      setSignature(sent);
+      const sentBody = (await sentResponse.json()) as { signature?: string; error?: string };
+      if (!sentResponse.ok || !sentBody.signature) throw new Error(sentBody.error || "The payment did not reach Solana.");
+      setSignature(sentBody.signature);
       setProgress("confirming");
     } catch (reason) {
       setProgress("error");
@@ -226,47 +257,67 @@ function PayActions({
     }
   }
 
+  const connectOptions = CONNECT_OPTIONS.filter((option) => walletShell == null || option.shell === walletShell);
+  const amountLabel = `${formatTokenAmount(sale.amt)} ${sale.token}`;
+
+  function choose(name: WalletName) {
+    setError(null);
+    setChoice(name);
+    select(name);
+  }
+
   return (
-    <>
+    <div className="mt-4 grid gap-2" data-pay-flow={connected && publicKey ? "connected" : walletShell ?? "external"}>
       {connected && publicKey ? (
-        <button
-          type="button"
-          onClick={() => void pay()}
-          disabled={expired || progress === "sending" || progress === "confirming" || progress === "finalized"}
-          className="mt-4 min-h-16 w-full rounded-full bg-ink text-lg font-semibold text-[#f6f1e8] disabled:opacity-40"
-        >
-          Pay {formatTokenAmount(sale.amt)} {sale.token}
-        </button>
-      ) : null}
-      <WalletLinks links={links} />
-      {!connected ? (
-        <div className="mt-3 grid gap-2">
-          {wallets
-            .filter(
-              (entry) =>
-                entry.readyState === WalletReadyState.Installed || entry.readyState === WalletReadyState.Loadable,
-            )
-            .map((entry) => (
-              <button
-                key={entry.adapter.name}
-                type="button"
-                onClick={() => {
-                  setError(null);
-                  setChoice(entry.adapter.name);
-                  select(entry.adapter.name as WalletName);
-                }}
-                className="min-h-12 rounded-full border border-line text-sm"
-              >
-                Connect {entry.adapter.name}
-              </button>
-            ))}
-        </div>
+        <>
+          <p className="text-center text-2xl font-semibold">{amountLabel}</p>
+          <p className="text-center text-stone-600">{formatNgn(sale.ngn)}</p>
+          <p className="mt-2 text-center text-sm text-stone-500">Connected wallet</p>
+          <p className="text-center text-base font-medium tracking-wide">{shortWallet(publicKey.toBase58())}</p>
+          {expired ? (
+            <p className="mt-2 text-sm text-clay">Ask the seller for a new link. This rate lock has ended.</p>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void pay()}
+              disabled={progress === "sending" || progress === "confirming" || progress === "finalized"}
+              className="mt-2 min-h-16 w-full rounded-full bg-ink text-lg font-semibold text-[#f6f1e8] disabled:opacity-40"
+            >
+              {progress === "sending" ? "Approve in your wallet…" : `Pay ${amountLabel}`}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              setChoice(null);
+              void disconnect();
+            }}
+            className="mt-1 text-sm text-stone-500 underline"
+          >
+            Change wallet
+          </button>
+        </>
       ) : (
-        <button type="button" onClick={() => void disconnect()} className="mt-3 text-sm text-stone-500 underline">
-          Disconnect {publicKey?.toBase58().slice(0, 4)}…
-        </button>
+        <>
+          {walletShell == null ? <WalletLinks links={links} /> : null}
+          {connectOptions.map((option) => (
+            <button
+              key={option.label}
+              type="button"
+              onClick={() => choose(option.name)}
+              className={
+                walletShell
+                  ? "min-h-16 w-full rounded-full bg-ink text-lg font-semibold text-[#f6f1e8]"
+                  : "min-h-12 w-full rounded-full border border-line text-sm"
+              }
+            >
+              {option.label}
+            </button>
+          ))}
+          {expired ? <p className="text-sm text-clay">Ask the seller for a new link. This rate lock has ended.</p> : null}
+        </>
       )}
-      {progress === "confirming" ? <p className="mt-4 text-lg">⏳ Confirming…</p> : null}
+      {progress === "confirming" ? <p className="mt-2 text-lg">⏳ Confirming…</p> : null}
       {progress === "finalized" ? (
         <p className="mt-4 text-lg">✅ Finalized. The vendor can release the goods once their screen turns green.</p>
       ) : null}
@@ -281,39 +332,37 @@ function PayActions({
         </a>
       ) : null}
       {error ? <p className="mt-3 text-sm text-clay">{error}</p> : null}
-    </>
+    </div>
   );
 }
 
-export function PayExperience({ inAppHint }: { inAppHint: boolean }) {
-  const params = useSearchParams();
-  const parsed = useMemo(() => parseSaleLink(params), [params]);
+export function PayExperience({ inAppHint, sale }: { inAppHint: boolean; sale: SaleLink }) {
   const [links, setLinks] = useState<{ phantom: string; solflare: string } | null>(null);
   const [adapters, setAdapters] = useState<Adapter[] | null>(null);
   const [now, setNow] = useState<number | null>(null);
   const [inApp, setInApp] = useState(inAppHint);
+  const [walletShell, setWalletShell] = useState<WalletShell | null>(null);
 
   useLayoutEffect(() => {
     const current = window.location.href;
     const origin = window.location.origin;
     setLinks({ phantom: phantomLink(current, origin), solflare: solflareLink(current, origin) });
-    const next: Adapter[] = [new PhantomWalletAdapter(), new SolflareWalletAdapter()];
-    if (/Android/i.test(navigator.userAgent)) {
-      next.push(
-        new SolanaMobileWalletAdapter({
-          addressSelector: createDefaultAddressSelector(),
-          appIdentity: {
-            name: "Release or Hold",
-            uri: origin,
-            icon: `${origin}/icon`,
-          },
-          authorizationResultCache: createDefaultAuthorizationResultCache(),
-          cluster: WalletAdapterNetwork.Mainnet,
-          onWalletNotFound: createDefaultWalletNotFoundHandler(),
-        }),
-      );
-    }
-    setAdapters(next);
+    setWalletShell(readWalletShell());
+    setAdapters([
+      new PhantomWalletAdapter(),
+      new SolflareWalletAdapter(),
+      new SolanaMobileWalletAdapter({
+        addressSelector: createDefaultAddressSelector(),
+        appIdentity: {
+          name: "Release or Hold",
+          uri: origin,
+          icon: `${origin}/icon`,
+        },
+        authorizationResultCache: createDefaultAuthorizationResultCache(),
+        cluster: WalletAdapterNetwork.Mainnet,
+        onWalletNotFound: createDefaultWalletNotFoundHandler(),
+      }),
+    ]);
     setInApp(inAppHint || Boolean((window as Window & { TelegramWebviewProxy?: unknown }).TelegramWebviewProxy));
   }, [inAppHint]);
 
@@ -323,33 +372,22 @@ export function PayExperience({ inAppHint }: { inAppHint: boolean }) {
     return () => clearInterval(timer);
   }, []);
 
-  if ("error" in parsed) {
-    return (
-      <main className="pt-6">
-        <h1 className="font-display text-4xl font-semibold">Pay link needs a fix</h1>
-        <p className="mt-3 text-stone-600">{parsed.error}</p>
-      </main>
-    );
-  }
-
-  const sale = parsed.sale;
   const expired = now != null && now > sale.exp;
   const body = (
     <>
       <Receipt sale={sale} now={now} />
-      {expired ? (
-        <p className="mt-4 text-sm text-clay">Ask the seller for a new link. This rate lock has ended.</p>
-      ) : null}
       {adapters ? (
-        <ConnectionProvider endpoint={PUBLIC_SOLANA_RPC}>
-          <WalletProvider wallets={adapters} autoConnect>
-            <PayActions sale={sale} expired={expired} links={links} />
-          </WalletProvider>
-        </ConnectionProvider>
+        <WalletProvider wallets={adapters} autoConnect>
+          <PayActions sale={sale} expired={expired} links={links} walletShell={walletShell} />
+        </WalletProvider>
       ) : (
-        <WalletLinks links={links} />
+        <div className="mt-4 grid gap-2">
+          <WalletLinks links={links} />
+        </div>
       )}
-      {inApp ? <p className="mt-4 text-sm leading-relaxed text-stone-600">{IN_APP_TIP}</p> : null}
+      {inApp && walletShell == null ? (
+        <p className="mt-4 text-sm leading-relaxed text-stone-600">{IN_APP_TIP}</p>
+      ) : null}
       <p className="mt-4 text-xs leading-relaxed text-stone-500">
         You approve the payment in your wallet. This page never asks for a seed phrase.
       </p>

@@ -6,6 +6,7 @@ const webpack = require("next/dist/compiled/webpack/webpack-lib.js");
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   reactStrictMode: true,
+  serverExternalPackages: ["@electric-sql/pglite"],
   transpilePackages: [
     "@solana/wallet-adapter-base",
     "@solana/wallet-adapter-react",

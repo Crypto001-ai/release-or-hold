@@ -1,32 +1,23 @@
 import "server-only";
 
 import { Connection, PublicKey } from "@solana/web3.js";
-import { PUBLIC_SOLANA_RPC } from "./copy";
+import { readSolanaRpcUrl } from "./config";
 import { incomingFromParsed, type ParsedLike } from "./parse-tx";
 import type { Finality, TransferEvent } from "./types";
 
 let connection: Connection | null = null;
+let connectionUrl = "";
 
 export function getConnection(): Connection {
-  if (connection) return connection;
-  connection = new Connection(rpcUrl(), {
+  const url = readSolanaRpcUrl();
+  if (connection && connectionUrl === url) return connection;
+  connectionUrl = url;
+  connection = new Connection(url, {
     commitment: "confirmed",
     disableRetryOnRateLimit: false,
-    fetch: (input, init) => fetch(input, { ...init, signal: AbortSignal.timeout(12_000) }),
+    fetch: (input, init) => fetch(input, { ...init, redirect: "error", signal: AbortSignal.timeout(12_000) }),
   });
   return connection;
-}
-
-function rpcUrl(): string {
-  const raw = process.env.SOLANA_RPC_URL?.trim();
-  if (!raw) return PUBLIC_SOLANA_RPC;
-  try {
-    const url = new URL(raw);
-    if (url.protocol !== "https:") return PUBLIC_SOLANA_RPC;
-    return raw;
-  } catch {
-    return PUBLIC_SOLANA_RPC;
-  }
 }
 
 function finalityOf(confirmation: string | null | undefined, err: unknown): Finality {
@@ -44,45 +35,68 @@ type SigInfo = {
   confirmationStatus?: string | null;
 };
 
-async function signaturesSince(
-  address: PublicKey,
-  startedSec: number,
-  pages: number,
-): Promise<SigInfo[]> {
-  const conn = getConnection();
-  const found: SigInfo[] = [];
-  let before: string | undefined;
-  for (let page = 0; page < pages; page += 1) {
-    const rows = await conn.getSignaturesForAddress(address, { limit: 20, before });
-    if (rows.length === 0) break;
-    let reachedOlder = false;
-    for (const row of rows) {
-      if ((row.blockTime ?? 0) < startedSec) {
-        reachedOlder = true;
-        continue;
-      }
-      found.push({
-        signature: row.signature,
-        blockTime: row.blockTime ?? null,
-        err: row.err,
-        confirmationStatus: row.confirmationStatus,
-      });
-    }
-    if (reachedOlder || rows.length < 20) break;
-    before = rows[rows.length - 1]?.signature;
-  }
-  return found;
+const parsedCache = new Map<string, { at: number; event: TransferEvent }>();
+
+function remember(event: TransferEvent) {
+  if (event.finality !== "finalized" || event.unparsed) return;
+  parsedCache.set(event.signature, { at: Date.now(), event });
+  if (parsedCache.size <= 200) return;
+  const oldest = [...parsedCache.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+  if (oldest) parsedCache.delete(oldest[0]);
 }
+
+function cachedEvent(signature: string, viaReference: boolean): TransferEvent | null {
+  const hit = parsedCache.get(signature);
+  if (!hit || Date.now() - hit.at > 3 * 60_000) return null;
+  return { ...hit.event, viaReference };
+}
+
+async function signaturesSince(address: PublicKey, startedSec: number, limit: number): Promise<SigInfo[]> {
+  const rows = await getConnection().getSignaturesForAddress(address, { limit });
+  return rows
+    .filter((row) => (row.blockTime ?? 0) >= startedSec)
+    .map((row) => ({
+      signature: row.signature,
+      blockTime: row.blockTime ?? null,
+      err: row.err,
+      confirmationStatus: row.confirmationStatus,
+    }));
+}
+
+const activityCache = new Map<string, { at: number; events: TransferEvent[] }>();
+const activityFlight = new Map<string, Promise<TransferEvent[]>>();
 
 export async function collectActivity(input: {
   reference: PublicKey;
   vendor: PublicKey;
   startedAt: number;
 }): Promise<TransferEvent[]> {
+  const key = input.reference.toBase58();
+  const hit = activityCache.get(key);
+  if (hit && Date.now() - hit.at < 3_000) return hit.events;
+  const flight = activityFlight.get(key);
+  if (flight) return flight;
+  const pending = loadActivity(input)
+    .then((events) => {
+      activityCache.set(key, { at: Date.now(), events });
+      return events;
+    })
+    .finally(() => {
+      activityFlight.delete(key);
+    });
+  activityFlight.set(key, pending);
+  return pending;
+}
+
+async function loadActivity(input: {
+  reference: PublicKey;
+  vendor: PublicKey;
+  startedAt: number;
+}): Promise<TransferEvent[]> {
   const startedSec = Math.floor(input.startedAt / 1000) - 90;
   const [referenceSigs, vendorSigs] = await Promise.all([
-    signaturesSince(input.reference, startedSec, 1),
-    signaturesSince(input.vendor, startedSec, 3),
+    signaturesSince(input.reference, startedSec, 5),
+    signaturesSince(input.vendor, startedSec, 8),
   ]);
 
   const merged = new Map<string, SigInfo & { viaReference: boolean }>();
@@ -96,59 +110,61 @@ export async function collectActivity(input: {
     });
   }
 
-  const rows = [...merged.values()].slice(0, 16);
+  const rows = [...merged.values()].slice(0, 8);
   if (rows.length === 0) return [];
+
+  const cached: TransferEvent[] = [];
+  const fresh = rows.filter((row) => {
+    const hit = cachedEvent(row.signature, row.viaReference);
+    if (!hit) return true;
+    cached.push({ ...hit, blockTime: hit.blockTime ?? row.blockTime });
+    return false;
+  });
+  if (fresh.length === 0) return cached;
 
   const conn = getConnection();
   const statuses = await conn.getSignatureStatuses(
-    rows.map((row) => row.signature),
+    fresh.map((row) => row.signature),
     { searchTransactionHistory: true },
   );
 
-  const events: TransferEvent[] = [];
-  for (let index = 0; index < rows.length; index += 4) {
-    const chunk = rows.slice(index, index + 4);
+  const events: TransferEvent[] = [...cached];
+  for (let index = 0; index < fresh.length; index += 4) {
+    const chunk = fresh.slice(index, index + 4);
     const parsed = await Promise.all(
       chunk.map(async (row, offset) => {
         const status = statuses.value[index + offset];
         const err = status?.err ?? row.err;
         const finality = finalityOf(status?.confirmationStatus ?? row.confirmationStatus, err);
+        const base = {
+          signature: row.signature,
+          viaReference: row.viaReference,
+          blockTime: row.blockTime,
+          nativeLamports: 0n,
+          tokens: [] as TransferEvent["tokens"],
+          unparsed: false,
+        };
         if (finality === "failed") {
-          return {
-            signature: row.signature,
-            viaReference: row.viaReference,
-            finality,
-            nativeLamports: 0n,
-            tokens: [],
-            unparsed: false,
-          } satisfies TransferEvent;
+          return { ...base, finality } satisfies TransferEvent;
         }
         const tx = await conn.getParsedTransaction(row.signature, {
           maxSupportedTransactionVersion: 0,
           commitment: "confirmed",
         });
-        if (!tx) {
-          return {
-            signature: row.signature,
-            viaReference: row.viaReference,
-            finality,
-            nativeLamports: 0n,
-            tokens: [],
-            unparsed: true,
-          } satisfies TransferEvent;
-        }
+        if (!tx) return { ...base, finality, unparsed: true } satisfies TransferEvent;
         const incoming = incomingFromParsed(adapt(tx), input.vendor.toBase58());
-        return {
-          signature: row.signature,
-          viaReference: row.viaReference,
+        const event = {
+          ...base,
           finality: tx.meta?.err ? "failed" : finality,
           nativeLamports: incoming?.nativeLamports ?? 0n,
           tokens: incoming?.tokens ?? [],
-          unparsed: false,
         } satisfies TransferEvent;
+        remember(event);
+        return event;
       }),
     );
     events.push(...parsed);
+    if (events.some((event) => event.viaReference && event.finality === "finalized" && !event.unparsed)) break;
   }
   return events;
 }
@@ -192,7 +208,27 @@ export type SignatureInspection = {
   movements: { kind: "sol" | "token"; owner: string; mint: string | null; amount: string; decimals: number }[];
 };
 
+const inspectionCache = new Map<string, { at: number; value: SignatureInspection }>();
+const inspectionFlight = new Map<string, Promise<SignatureInspection>>();
+
 export async function inspectSignature(signature: string): Promise<SignatureInspection> {
+  const hit = inspectionCache.get(signature);
+  if (hit && Date.now() - hit.at < 20_000) return hit.value;
+  const flight = inspectionFlight.get(signature);
+  if (flight) return flight;
+  const pending = loadInspection(signature)
+    .then((value) => {
+      inspectionCache.set(signature, { at: Date.now(), value });
+      return value;
+    })
+    .finally(() => {
+      inspectionFlight.delete(signature);
+    });
+  inspectionFlight.set(signature, pending);
+  return pending;
+}
+
+async function loadInspection(signature: string): Promise<SignatureInspection> {
   const conn = getConnection();
   const [status, tx] = await Promise.all([
     conn.getSignatureStatuses([signature], { searchTransactionHistory: true }),
@@ -235,7 +271,33 @@ export async function inspectSignature(signature: string): Promise<SignatureInsp
   return { found: true, failed: false, finality, movements: movements.slice(0, 8) };
 }
 
+const finalityCache = new Map<string, { at: number; value: { finality: Finality; err: boolean } }>();
+const finalityFlight = new Map<string, Promise<{ finality: Finality; err: boolean }>>();
+
+export function peekFinality(signature: string, maxAge = 2_000): { finality: Finality; err: boolean } | null {
+  const hit = finalityCache.get(signature);
+  if (!hit || Date.now() - hit.at > maxAge) return null;
+  return hit.value;
+}
+
 export async function signatureFinality(signature: string): Promise<{ finality: Finality; err: boolean }> {
+  const fresh = peekFinality(signature);
+  if (fresh) return fresh;
+  const flight = finalityFlight.get(signature);
+  if (flight) return flight;
+  const pending = loadFinality(signature)
+    .then((value) => {
+      finalityCache.set(signature, { at: Date.now(), value });
+      return value;
+    })
+    .finally(() => {
+      finalityFlight.delete(signature);
+    });
+  finalityFlight.set(signature, pending);
+  return pending;
+}
+
+async function loadFinality(signature: string): Promise<{ finality: Finality; err: boolean }> {
   const status = await getConnection().getSignatureStatuses([signature], { searchTransactionHistory: true });
   const row = status.value[0];
   if (!row) return { finality: "unknown", err: false };

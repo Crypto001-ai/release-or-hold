@@ -3,7 +3,6 @@
 import "@/lib/browser-buffer";
 
 import { useEffect, useMemo, useState } from "react";
-import { Keypair } from "@solana/web3.js";
 import { Attribution } from "@/components/Attribution";
 import { InspectPanel } from "@/components/InspectPanel";
 import { VerdictCard } from "@/components/VerdictCard";
@@ -11,7 +10,6 @@ import { telegramShare, whatsappShare } from "@/lib/links";
 import {
   formatNgn,
   formatRate,
-  formatRateParam,
   formatRaw,
   formatTokenAmount,
   ngnToTokenRaw,
@@ -25,7 +23,6 @@ type Settings = {
   wallet: string;
   bufferPct: number;
   tokens: TokenSymbol[];
-  label: string;
 };
 
 type Quote = {
@@ -38,6 +35,7 @@ type Quote = {
 };
 
 type ActiveSale = {
+  id: string;
   reference: string;
   vendorWallet: string;
   expectedMint: string;
@@ -45,7 +43,6 @@ type ActiveSale = {
   expectedNgn: number;
   startedAt: number;
   token: TokenSymbol;
-  label: string;
   payUrl: string;
   rate: number;
   exp: number;
@@ -60,6 +57,7 @@ type VerdictResponse = {
   token?: unknown;
   attribution?: string | null;
   rpcError?: boolean;
+  terminal?: boolean;
   error?: string;
 };
 
@@ -69,7 +67,6 @@ const DEFAULT_SETTINGS: Settings = {
   wallet: "",
   bufferPct: 3.5,
   tokens: [...TOKEN_SYMBOLS],
-  label: "",
 };
 
 function loadSettings(): Settings {
@@ -85,7 +82,6 @@ function loadSettings(): Settings {
       wallet: typeof parsed.wallet === "string" ? parsed.wallet : "",
       bufferPct: Number.isFinite(buffer) ? Math.min(20, Math.max(0, buffer)) : 3.5,
       tokens: tokens.length > 0 ? tokens : DEFAULT_SETTINGS.tokens,
-      label: typeof parsed.label === "string" ? parsed.label.slice(0, 48) : "",
     };
   } catch {
     return DEFAULT_SETTINGS;
@@ -158,21 +154,18 @@ export function VendorDesk() {
   }, []);
 
   useEffect(() => {
-    if (!sale || verdict?.verdict === "RELEASE") return;
+    if (!sale?.id || verdict?.verdict === "RELEASE" || verdict?.terminal) return;
     let stop = false;
     let timer: ReturnType<typeof setTimeout>;
+    const watch = () => document.visibilityState === "visible";
     async function tick() {
+      if (!watch()) return;
       try {
         const response = await fetch("/api/verdict", {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
-            reference: sale?.reference,
-            vendorWallet: sale?.vendorWallet,
-            expectedMint: sale?.expectedMint,
-            expectedAmount: sale?.expectedAmount,
-            expectedNgn: sale?.expectedNgn,
-            startedAt: sale?.startedAt,
+            saleId: sale?.id,
           }),
         });
         const data = (await response.json()) as VerdictResponse;
@@ -183,21 +176,24 @@ export function VendorDesk() {
             if (data.rpcError && previous) return previous;
             return data;
           });
-          if (data.verdict === "RELEASE") return;
+          if (data.verdict === "RELEASE" || data.terminal || Date.now() > (sale?.exp ?? 0)) return;
         }
       } catch {
-        if (!stop) {
-          setVerdict((previous) => previous);
-        }
+        if (!stop) setVerdict((previous) => previous);
       }
-      if (!stop) timer = setTimeout(tick, 3_000);
+      if (!stop && watch() && Date.now() <= (sale?.exp ?? 0)) timer = setTimeout(tick, 3_000);
     }
-    void tick();
+    function onVisible() {
+      if (watch()) void tick();
+    }
+    document.addEventListener("visibilitychange", onVisible);
+    if (watch()) void tick();
     return () => {
       stop = true;
       clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [sale, verdict?.verdict]);
+  }, [sale, verdict?.verdict, verdict?.terminal]);
 
   const quote = quotes?.find((item) => item.symbol === token) ?? null;
   const ngn = Number(ngnText.replace(/,/g, ""));
@@ -220,45 +216,62 @@ export function VendorDesk() {
     setSettings((current) => ({ ...current, ...partial }));
   }
 
-  function generate() {
-    if (!priced || !quote || !walletOk) return;
-    const reference = Keypair.generate().publicKey.toBase58();
-    const startedAt = Date.now();
-    const exp = startedAt + 10 * 60 * 1000;
-    const label = settings.label.trim() || "Payment";
-    const params = new URLSearchParams({
-      to: parseAddress(settings.wallet)?.toBase58() ?? "",
-      ngn: String(ngn),
-      token,
-      amt: priced.amount,
-      mint: quote.mint,
-      ref: reference,
-      rate: formatRateParam(priced.street),
-      exp: String(exp),
-      label,
-    });
-    const payUrl = `${window.location.origin}/pay?${params.toString()}`;
-    const next: ActiveSale = {
-      reference,
-      vendorWallet: parseAddress(settings.wallet)?.toBase58() ?? "",
-      expectedMint: quote.mint,
-      expectedAmount: priced.amount,
-      expectedNgn: ngn,
-      startedAt,
-      token,
-      label,
-      payUrl,
-      rate: priced.street,
-      exp,
-    };
-    setSale(next);
-    setVerdict(null);
-    setCopied(false);
-    sessionStorage.setItem(SALE_KEY, JSON.stringify(next));
+  async function generate() {
+    if (!priced || !walletOk) return;
+    setPriceError(null);
+    try {
+      const response = await fetch("/api/sales", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          vendorWallet: settings.wallet,
+          token,
+          ngnAmount: ngn,
+          streetBufferPct: settings.bufferPct,
+        }),
+      });
+      const data = (await response.json()) as {
+        error?: string;
+        id?: string;
+        shortPath?: string;
+        reference?: string;
+        vendorWallet?: string;
+        mint?: string;
+        tokenAmount?: string;
+        ngnAmount?: number;
+        startedAt?: number;
+        token?: TokenSymbol;
+        streetRate?: number;
+        expiresAt?: number;
+      };
+      if (!response.ok || !data.id || !data.shortPath) {
+        setPriceError(data.error || "Could not create the pay link.");
+        return;
+      }
+      const next: ActiveSale = {
+        id: data.id,
+        reference: data.reference || "",
+        vendorWallet: data.vendorWallet || "",
+        expectedMint: data.mint || "",
+        expectedAmount: data.tokenAmount || "",
+        expectedNgn: data.ngnAmount || ngn,
+        startedAt: data.startedAt || Date.now(),
+        token: data.token || token,
+        payUrl: `${window.location.origin}${data.shortPath}`,
+        rate: data.streetRate || 0,
+        exp: data.expiresAt || Date.now(),
+      };
+      setSale(next);
+      setVerdict(null);
+      setCopied(false);
+      sessionStorage.setItem(SALE_KEY, JSON.stringify(next));
+    } catch {
+      setPriceError("Could not create the pay link.");
+    }
   }
 
   const shareText = sale
-    ? `${sale.label}: pay ${formatNgn(sale.expectedNgn)} (${formatTokenAmount(sale.expectedAmount)} ${sale.token})`
+    ? `Pay ${formatNgn(sale.expectedNgn)} (${formatTokenAmount(sale.expectedAmount)} ${sale.token})`
     : "";
 
   return (
@@ -313,16 +326,6 @@ export function VendorDesk() {
                 />
               </label>
             ) : null}
-            <label className="block text-sm" htmlFor="shop-label">
-              Name on the pay link
-              <input
-                id="shop-label"
-                value={settings.label}
-                onChange={(event) => patch({ label: event.target.value.slice(0, 48) })}
-                placeholder="Ada's kiosk"
-                className="mt-2 w-full rounded-2xl border border-line bg-white px-3 py-3 text-base outline-none focus:border-ink"
-              />
-            </label>
             <label className="block text-sm" htmlFor="buffer">
               Street-rate buffer
               <input

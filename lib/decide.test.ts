@@ -6,6 +6,8 @@ import { emptyFacts, type TokenFacts, type TransferEvent } from "./types";
 
 const usdc = TOKENS.USDC;
 const expectedRaw = 10_000_000n;
+const now = 1_700_000_000_000;
+const expiresAt = now + 10 * 60 * 1000;
 
 function facts(overrides: Partial<TokenFacts> = {}): TokenFacts {
   return emptyFacts({
@@ -28,6 +30,7 @@ function event(overrides: Partial<TransferEvent> = {}): TransferEvent {
     signature: "sig",
     viaReference: true,
     finality: "finalized",
+    blockTime: Math.floor(now / 1000) - 20,
     nativeLamports: 0n,
     tokens: [{ mint: usdc.mint, raw: expectedRaw, decimals: 6 }],
     unparsed: false,
@@ -36,7 +39,7 @@ function event(overrides: Partial<TransferEvent> = {}): TransferEvent {
 }
 
 function sale(events: TransferEvent[], tokenFacts: TokenFacts | null = facts(), mint = usdc.mint) {
-  return decideSale({ expectedMint: mint, expectedRaw, facts: tokenFacts, events });
+  return decideSale({ expectedMint: mint, expectedRaw, facts: tokenFacts, events, now, expiresAt });
 }
 
 test("no activity waits and does not release", () => {
@@ -134,15 +137,60 @@ test("native SOL and wrapped SOL can both clear a SOL sale", () => {
     expectedRaw: 1_000_000_000n,
     facts: solFacts,
     events: [event({ nativeLamports: 1_000_000_000n, tokens: [] })],
+    now,
+    expiresAt,
   });
   const wrapped = decideSale({
     expectedMint: TOKENS.SOL.mint,
     expectedRaw: 1_000_000_000n,
     facts: solFacts,
     events: [event({ tokens: [{ mint: TOKENS.SOL.mint, raw: 1_000_000_000n, decimals: 9 }] })],
+    now,
+    expiresAt,
   });
   assert.equal(native.verdict, "RELEASE");
   assert.equal(wrapped.verdict, "RELEASE");
+});
+
+test("a matching transfer without the pay-link reference never releases", () => {
+  const decision = sale([event({ viaReference: false, signature: "manual" })]);
+  assert.equal(decision.verdict, "HOLD");
+  assert.equal(decision.releaseGoods, false);
+  assert.match(decision.reason, /pay link reference/i);
+});
+
+test("an expired rate lock holds unless the pay-link payment was already finalized", () => {
+  const expired = decideSale({
+    expectedMint: usdc.mint,
+    expectedRaw,
+    facts: facts(),
+    events: [event({ finality: "confirmed", blockTime: Math.floor(now / 1000) })],
+    now: expiresAt + 1_000,
+    expiresAt,
+  });
+  assert.equal(expired.verdict, "HOLD");
+  assert.match(expired.reason, /Rate lock ended/i);
+
+  const late = decideSale({
+    expectedMint: usdc.mint,
+    expectedRaw,
+    facts: facts(),
+    events: [event({ blockTime: Math.floor((expiresAt + 5_000) / 1000) })],
+    now: expiresAt + 10_000,
+    expiresAt,
+  });
+  assert.equal(late.verdict, "HOLD");
+
+  const inTime = decideSale({
+    expectedMint: usdc.mint,
+    expectedRaw,
+    facts: facts(),
+    events: [event({ blockTime: Math.floor((expiresAt - 5_000) / 1000) })],
+    now: expiresAt + 10_000,
+    expiresAt,
+  });
+  assert.equal(inTime.verdict, "RELEASE");
+  assert.equal(inTime.releaseGoods, true);
 });
 
 test("a pay-link transaction that does not pay the sale holds", () => {

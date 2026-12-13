@@ -1,24 +1,42 @@
-import { ATTRIBUTION } from "@/lib/copy";
-import { checkToken } from "@/lib/coingecko";
+import { isConfigurationError } from "@/lib/config";
+import { ATTRIBUTION, STALE_NOTICE } from "@/lib/copy";
+import { readToken } from "@/lib/coingecko";
 import { inspectToken } from "@/lib/decide";
 import { json } from "@/lib/http";
 import { parseAddress } from "@/lib/keys";
-import { allowIp, clientIp } from "@/lib/rate-limit";
 import { formatUsdCompact } from "@/lib/money";
+import { allowsSameOriginWrite } from "@/lib/same-origin";
+import { isAcceptedMint } from "@/lib/tokens";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 export async function GET(request: Request) {
-  if (!allowIp(`token:${clientIp(request)}`, 20)) {
-    return json({ error: "Too many token checks. Wait a moment and try again.", attribution: ATTRIBUTION }, 429);
-  }
+  if (!allowsSameOriginWrite(request)) return json({ error: "Open this page to continue." }, 403);
   const mint = new URL(request.url).searchParams.get("mint")?.trim() ?? "";
-  if (!parseAddress(mint)) {
-    return json({ error: "Pass a Solana token address in the mint query.", attribution: ATTRIBUTION }, 400);
+  if (!parseAddress(mint) || !isAcceptedMint(mint)) {
+    return json(
+      { error: "Only USDC, USDT, SOL, JUP, and BONK can be checked.", ok: false, failSafe: "HOLD", attribution: ATTRIBUTION },
+      400,
+    );
   }
 
-  const facts = await checkToken(mint);
+  let facts;
+  let stale = false;
+  try {
+    const read = await readToken(mint, request);
+    facts = read.facts;
+    stale = read.stale;
+  } catch (error) {
+    if (isConfigurationError(error)) {
+      return json(
+        { error: "Live checks are unavailable right now.", ok: false, failSafe: "HOLD", attribution: ATTRIBUTION },
+        503,
+      );
+    }
+    console.error("token check failed", error instanceof Error ? error.name : "error");
+    return json({ error: "CoinGecko could not be reached.", ok: false, failSafe: "HOLD", attribution: ATTRIBUTION }, 503);
+  }
   const explained = inspectToken(facts);
   return json({
     mint,
@@ -48,5 +66,7 @@ export async function GET(request: Request) {
     issues: explained.issues,
     notes: explained.notes,
     source: facts.source,
+    stale,
+    notice: stale ? STALE_NOTICE : undefined,
   });
 }

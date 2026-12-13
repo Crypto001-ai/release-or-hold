@@ -21,13 +21,14 @@ export type TokenFacts = {
   reserveUsd: number | null;
   pools: { name: string; dex: string | null; reserveUsd: number }[];
   updatedAt: string | null;
-  source: "coingecko" | "geckoterminal" | null;
+  source: "coingecko" | null;
 };
 
 export type TransferEvent = {
   signature: string;
   viaReference: boolean;
   finality: Finality;
+  blockTime: number | null;
   nativeLamports: bigint;
   tokens: { mint: string; raw: bigint; decimals: number }[];
   unparsed: boolean;

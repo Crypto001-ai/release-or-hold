@@ -19,9 +19,16 @@ export type SaleDecision = {
   checks: Check[];
   suspiciousMint: string | null;
   releaseGoods: boolean;
+  terminal: boolean;
 };
 
-type Kind = "exact" | "short" | "over" | "other" | "unparsed" | "mismatch" | "ignore";
+type Kind = "exact" | "short" | "over" | "other" | "unparsed" | "unreferenced" | "mismatch" | "ignore";
+
+export const RATE_LOCK_REASON =
+  "Rate lock ended before payment finalized. Confirm the current naira value or create a new pay link before releasing.";
+
+export const UNREFERENCED_REASON =
+  "Transfer arrived without this sale's pay link reference — verify manually before releasing";
 
 type Classified = TransferEvent & { kind: Kind; suspiciousMint: string | null };
 
@@ -65,6 +72,8 @@ function classify(event: TransferEvent, token: CatalogToken, expectedRaw: bigint
       else if (hitKind === "over" && uiAtLeast(hit.raw, token.decimals, 0.01)) kind = "over";
     }
   }
+
+  if (kind === "exact" && !event.viaReference) return { ...base, kind: "unreferenced" };
 
   if (kind === "ignore") {
     for (const item of event.tokens) {
@@ -167,11 +176,21 @@ export function hasExactPayment(
   return events.some((event) => classify(event, token, expectedRaw).kind === "exact");
 }
 
+function lockEnded(now: number, expiresAt: number): boolean {
+  return Number.isFinite(now) && Number.isFinite(expiresAt) && now > expiresAt;
+}
+
+function finalizedBeforeExpiry(event: TransferEvent, expiresAt: number): boolean {
+  return event.blockTime != null && event.blockTime * 1000 <= expiresAt;
+}
+
 export function decideSale(input: {
   expectedMint: string;
   expectedRaw: bigint;
   facts: TokenFacts | null;
   events: TransferEvent[];
+  now: number;
+  expiresAt: number;
 }): SaleDecision {
   const token = tokenByMint(input.expectedMint);
   if (!token) {
@@ -188,7 +207,10 @@ export function decideSale(input: {
   }
 
   const classified = input.events.map((event) => classify(event, token, input.expectedRaw));
-  const exact = classified.filter((event) => event.kind === "exact").sort((a, b) => rank(b) - rank(a));
+  const exact = classified
+    .filter((event) => event.kind === "exact" && event.viaReference)
+    .sort((a, b) => rank(b) - rank(a));
+  const unreferenced = classified.filter((event) => event.kind === "unreferenced");
   const short = classified.filter((event) => event.kind === "short");
   const over = classified.filter((event) => event.kind === "over");
   const other = classified.filter((event) => event.kind === "other");
@@ -219,6 +241,18 @@ export function decideSale(input: {
       });
     }
     if (best.finality !== "finalized") {
+      if (lockEnded(input.now, input.expiresAt)) {
+        return finish({
+          verdict: "HOLD",
+          reason: RATE_LOCK_REASON,
+          warnings: warning,
+          signature: best.signature,
+          finality: best.finality,
+          viaPayLink: true,
+          suspiciousMint: null,
+          checks: checks({ payment: "pass", finished: "fail", amount: "pass", gecko: "pass" }),
+        });
+      }
       return finish({
         verdict: "WAIT",
         reason: "Payment seen. Solana has not finished it yet. Do not hand over the goods.",
@@ -230,6 +264,18 @@ export function decideSale(input: {
         checks: checks({ payment: "pass", finished: "wait", amount: "pass", gecko: "pass" }),
       });
     }
+    if (lockEnded(input.now, input.expiresAt) && !finalizedBeforeExpiry(best, input.expiresAt)) {
+      return finish({
+        verdict: "HOLD",
+        reason: RATE_LOCK_REASON,
+        warnings: warning,
+        signature: best.signature,
+        finality: best.finality,
+        viaPayLink: true,
+        suspiciousMint: null,
+        checks: checks({ payment: "pass", finished: "fail", amount: "pass", gecko: "pass" }),
+      });
+    }
     return finish({
       verdict: "RELEASE",
       reason: gate.reason,
@@ -239,6 +285,20 @@ export function decideSale(input: {
       viaPayLink: best.viaReference,
       suspiciousMint: other[0]?.suspiciousMint ?? null,
       checks: checks({ payment: "pass", finished: "pass", amount: "pass", gecko: "pass" }),
+    });
+  }
+
+  if (unreferenced.length > 0) {
+    const event = unreferenced[0];
+    return finish({
+      verdict: "HOLD",
+      reason: UNREFERENCED_REASON,
+      warnings: [],
+      signature: event.signature,
+      finality: event.finality,
+      viaPayLink: false,
+      suspiciousMint: null,
+      checks: checks({ payment: "fail", finished: "skip", amount: "pass", gecko: "skip" }),
     });
   }
 
@@ -325,8 +385,13 @@ export function decideSale(input: {
   });
 }
 
-function finish(decision: Omit<SaleDecision, "releaseGoods">): SaleDecision {
-  return { ...decision, releaseGoods: decision.verdict === "RELEASE" };
+function finish(decision: Omit<SaleDecision, "releaseGoods" | "terminal">): SaleDecision {
+  const retry = /try again|could not be reached/i.test(decision.reason);
+  return {
+    ...decision,
+    releaseGoods: decision.verdict === "RELEASE",
+    terminal: decision.verdict === "RELEASE" || (decision.verdict === "HOLD" && !retry),
+  };
 }
 
 function checks(states: { payment: Check["state"]; finished: Check["state"]; amount: Check["state"]; gecko: Check["state"] }): Check[] {

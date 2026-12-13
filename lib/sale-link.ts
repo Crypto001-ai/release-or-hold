@@ -3,6 +3,7 @@ import { tokenBySymbol, type TokenSymbol } from "./tokens";
 import { parseAddress } from "./keys";
 
 export type SaleLink = {
+  id: string;
   to: string;
   ngn: number;
   token: TokenSymbol;
@@ -12,16 +13,10 @@ export type SaleLink = {
   ref: string;
   rate: number;
   exp: number;
-  label: string;
 };
 
 function first(value: string | null): string {
   return value?.trim() ?? "";
-}
-
-export function cleanLabel(value: string): string {
-  const text = value.replace(/[\u0000-\u001f\u007f<>]/g, "").trim().slice(0, 48);
-  return text || "Payment";
 }
 
 export function parseSaleLink(params: { get(name: string): string | null }): { sale: SaleLink } | { error: string } {
@@ -43,6 +38,7 @@ export function parseSaleLink(params: { get(name: string): string | null }): { s
   }
   return {
     sale: {
+      id: "",
       to: to.toBase58(),
       ngn,
       token: token.symbol,
@@ -52,7 +48,6 @@ export function parseSaleLink(params: { get(name: string): string | null }): { s
       ref: ref.toBase58(),
       rate,
       exp,
-      label: cleanLabel(first(params.get("label"))),
     },
   };
 }

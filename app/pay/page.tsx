@@ -1,32 +1,17 @@
 import type { Metadata } from "next";
-import { headers } from "next/headers";
-import { Suspense } from "react";
-import { PayExperience } from "@/components/PayExperience";
-import { isInAppBrowser } from "@/lib/links";
-import { cleanLabel } from "@/lib/sale-link";
+import { OLD_PAY_MESSAGE } from "@/lib/sale-record";
 
-type Search = Record<string, string | string[] | undefined>;
+export const metadata: Metadata = {
+  title: "Payment Link · Release or Hold",
+  description: "Pay with Solana via Release or Hold",
+};
 
-function one(value: string | string[] | undefined): string {
-  return Array.isArray(value) ? value[0] ?? "" : value ?? "";
-}
-
-export async function generateMetadata({ searchParams }: { searchParams: Promise<Search> }): Promise<Metadata> {
-  const params = await searchParams;
-  const label = cleanLabel(one(params.label));
-  const ngn = one(params.ngn);
-  const token = one(params.token);
-  return {
-    title: ngn ? `Pay ₦${ngn}` : "Pay",
-    description: `${label} is requesting${ngn ? ` ₦${ngn}` : " a payment"}${token ? ` in ${token}` : ""}.`,
-  };
-}
-
-export default async function PayPage() {
-  const userAgent = (await headers()).get("user-agent") ?? "";
+export default function PayPage() {
   return (
-    <Suspense fallback={<p className="pt-8 text-sm text-stone-500">Loading payment…</p>}>
-      <PayExperience inAppHint={isInAppBrowser(userAgent)} />
-    </Suspense>
+    <main className="pt-10">
+      <p className="text-xs uppercase tracking-[0.18em] text-stone-500">Payment</p>
+      <h1 className="mt-2 font-display text-4xl font-semibold">Link retired</h1>
+      <p className="mt-3 text-stone-600">{OLD_PAY_MESSAGE}</p>
+    </main>
   );
 }
